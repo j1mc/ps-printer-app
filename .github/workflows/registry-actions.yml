@@ -195,8 +195,10 @@ jobs:
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             skopeo copy --preserve-digests --authfile "$authfile" "oci:layout-${arch}:build" "docker://${image}@${digest}"
             source="${image}@${digest}"
-            [[ "$(skopeo inspect --no-tags --authfile "$authfile" "docker://${source}" | jq -r .Architecture)" == "$platform" ]]
-            skopeo inspect --config --authfile "$authfile" "docker://${source}" | jq -e \
+            arch_meta="$(scripts/registry-inspect.sh --no-tags --authfile "$authfile" "docker://${source}")"
+            [[ "$(jq -r .Architecture <<< "$arch_meta")" == "$platform" ]]
+            arch_config="$(scripts/registry-inspect.sh --config --authfile "$authfile" "docker://${source}")"
+            jq -e \
               --arg version "$VERSION" --arg revision "$REVISION" --arg created "$CREATED" \
               --arg fsdk_version "$FSDK_VERSION" --arg fsdk_ref "$FSDK_REF" \
               '.config.User == "65532:65532" and
@@ -205,7 +207,7 @@ jobs:
                .config.Labels["org.opencontainers.image.revision"] == $revision and
                .config.Labels["org.opencontainers.image.created"] == $created and
                .config.Labels["io.projectbluefin.fsdk.version"] == $fsdk_version and
-               .config.Labels["io.projectbluefin.fsdk.ref"] == $fsdk_ref'
+               .config.Labels["io.projectbluefin.fsdk.ref"] == $fsdk_ref' <<< "$arch_config"
             sources+=("$source")
             echo "${arch}-digest=$digest" >> "$GITHUB_OUTPUT"
           done
@@ -223,7 +225,7 @@ jobs:
             "${sources[@]}" > index.json
           digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
           oras manifest push --media-type application/vnd.oci.image.index.v1+json "${image}@${digest}" index.json
-          [[ "$(skopeo inspect --raw --authfile "$authfile" "docker://${image}@${digest}" | sha256sum | cut -d' ' -f1)" == "${digest#sha256:}" ]]
+          scripts/registry-inspect.sh --expect-digest "$digest" --raw --authfile "$authfile" "docker://${image}@${digest}" >/dev/null
           echo "name=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Sign index and architecture manifests and attach signed SPDX SBOM
@@ -239,7 +241,8 @@ jobs:
             --annotation org.opencontainers.image.title=ps-printer-app-sbom \
             "${IMAGE}@${DIGEST}" \
             ps-printer-app.spdx.json:application/spdx+json | jq -r .digest)"
-          [[ "$sbom_digest" == sha256:* ]]
+          [[ "$sbom_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          scripts/registry-inspect.sh --expect-digest "$sbom_digest" --raw --authfile "$HOME/.docker/config.json" "docker://${IMAGE}@${sbom_digest}" >/dev/null
           cosign sign --yes "${IMAGE}@${sbom_digest}"
           echo "sbom-digest=$sbom_digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -275,7 +278,7 @@ jobs:
           oras discover --format json "${IMAGE}@${DIGEST}" | jq -e \
             --arg digest "$SBOM_DIGEST" \
             '.referrers[] | select(.digest == $digest and .artifactType == "application/vnd.spdx+json")'
-          raw="$(skopeo inspect --raw "docker://${IMAGE}@${DIGEST}")"
+          raw="$(scripts/registry-inspect.sh --expect-digest "$DIGEST" --raw "docker://${IMAGE}@${DIGEST}")"
           [[ "$(jq -r '[.manifests[].platform.architecture] | sort | join(" ")' <<< "$raw")" == 'amd64 arm64' ]]
           [[ "$(jq -r '[.manifests[].digest] | sort | join(" ")' <<< "$raw")" == "$(printf '%s\n' "$X86_64_DIGEST" "$AARCH64_DIGEST" | sort | paste -sd ' ')" ]]
           jq -e --arg version "$VERSION" --arg revision "$REVISION" --arg created "$CREATED" \
@@ -302,5 +305,5 @@ jobs:
           oras tag "${IMAGE}@${X86_64_DIGEST}" "${VERSION}-x86_64"
           oras tag "${IMAGE}@${AARCH64_DIGEST}" "${VERSION}-aarch64"
           oras tag "${IMAGE}@${DIGEST}" "${VERSION}"
-          [[ "$(skopeo inspect --raw "docker://${IMAGE}:${VERSION}" | sha256sum | cut -d' ' -f1)" == "${DIGEST#sha256:}" ]]
+          scripts/registry-inspect.sh --expect-digest "$DIGEST" --raw "docker://${IMAGE}:${VERSION}" >/dev/null
           oras tag "${IMAGE}@${DIGEST}" stable
